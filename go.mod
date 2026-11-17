@@ -1,7 +1,7 @@
 module github.com/metacubex/smux
 
-go 1.18
+go 1.26.0
 
-require github.com/metacubex/sing v0.5.2
+require github.com/metacubex/sing v0.5.9
 
-require golang.org/x/sys v0.21.0 // indirect
+require golang.org/x/sys v0.50.0 // indirect
