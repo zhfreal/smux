@@ -1,6 +1,6 @@
 # Codebase Change Statement: smux
 
-**Current Codebase:** `zhfreal/smux` (`meta-patched`, Tag: `v1.5.50+patch2`)  
+**Current Codebase:** `zhfreal/smux` (`meta-patched`, Tag: `v1.5.50+patch3`)  
 **Original Upstream Baseline:** `MetaCubeX/smux` (Branch `meta`, Tag: `meta-v1.5.50`, Commit `d0c8756d3141ce2c9aa1046df6a93985441c6033`)  
 **Repository Location:** `./smux-mine`  
 **Status:** Production-Ready, Verified (`go build ./...`, `go vet ./...`, and `go test -race` passing)
