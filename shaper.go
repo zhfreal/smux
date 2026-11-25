@@ -34,6 +34,13 @@ func _itimediff(later, earlier uint32) int32 {
 	return (int32)(later - earlier)
 }
 
+var shaperHeapPool = sync.Pool{
+	New: func() any {
+		h := make(shaperHeap, 0, 8)
+		return &h
+	},
+}
+
 // shaperHeap is a min-heap of writeRequest.
 // It orders writeRequests by class first, then by sequence number within the same class.
 type shaperHeap []writeRequest
@@ -86,7 +93,9 @@ func (sq *shaperQueue) Push(req writeRequest) {
 	// create heap for the stream if not exists.
 	sid := req.frame.sid
 	if _, ok := sq.streams[sid]; !ok {
-		sq.streams[sid] = new(shaperHeap)
+		h := shaperHeapPool.Get().(*shaperHeap)
+		*h = (*h)[:0]
+		sq.streams[sid] = h
 		elem := sq.rrList.PushBack(sid)
 		if sq.next == nil {
 			sq.next = elem
@@ -133,6 +142,10 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 			// If the heap is empty after popping, delete it.
 			if h.Len() == 0 {
 				delete(sq.streams, sid)
+				if cap(*h) <= 256 {
+					*h = (*h)[:0]
+					shaperHeapPool.Put(h)
+				}
 				sq.rrList.Remove(current)
 				// if a list has only one element, then current->next will point to itself,
 				// so after removing current, we need to set next to nil.

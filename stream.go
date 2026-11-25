@@ -131,7 +131,12 @@ func (s *stream) tryReadV1(b []byte) (n int, err error) {
 			s.buffers[0] = nil
 			s.buffers = s.buffers[1:]
 			defaultAllocator.Put(s.heads[0])
+			s.heads[0] = nil
 			s.heads = s.heads[1:]
+			if len(s.buffers) == 0 {
+				s.buffers = nil
+				s.heads = nil
+			}
 		}
 	}
 	s.bufferLock.Unlock()
@@ -169,7 +174,12 @@ func (s *stream) tryReadV2(b []byte) (n int, err error) {
 			s.buffers[0] = nil
 			s.buffers = s.buffers[1:]
 			defaultAllocator.Put(s.heads[0])
+			s.heads[0] = nil
 			s.heads = s.heads[1:]
+			if len(s.buffers) == 0 {
+				s.buffers = nil
+				s.heads = nil
+			}
 		}
 	}
 
@@ -235,8 +245,14 @@ func (s *stream) writeToV1(w io.Writer) (n int64, err error) {
 		if len(s.buffers) > 0 {
 			buf = s.buffers[0]
 			head = s.heads[0]
+			s.buffers[0] = nil
+			s.heads[0] = nil
 			s.buffers = s.buffers[1:]
 			s.heads = s.heads[1:]
+			if len(s.buffers) == 0 {
+				s.buffers = nil
+				s.heads = nil
+			}
 		}
 		s.bufferLock.Unlock()
 
@@ -271,8 +287,14 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 		if len(s.buffers) > 0 {
 			buf = s.buffers[0]
 			head = s.heads[0]
+			s.buffers[0] = nil
+			s.heads[0] = nil
 			s.buffers = s.buffers[1:]
 			s.heads = s.heads[1:]
+			if len(s.buffers) == 0 {
+				s.buffers = nil
+				s.heads = nil
+			}
 		}
 
 		// in v2, we need to track the number of bytes read

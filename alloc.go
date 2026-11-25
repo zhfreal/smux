@@ -34,12 +34,16 @@ type Allocator struct {
 }
 
 func (alloc *Allocator) Get(size int) *[]byte {
+	if size <= 0 {
+		empty := make([]byte, 0)
+		return &empty
+	}
 	buffer := buf.DefaultAllocator.Get(size)
 	return &buffer
 }
 
 func (alloc *Allocator) Put(buffer *[]byte) error {
-	if buffer == nil {
+	if buffer == nil || cap(*buffer) == 0 {
 		return errors.New("allocator Put() incorrect buffer size")
 	}
 	return buf.DefaultAllocator.Put(*buffer)
