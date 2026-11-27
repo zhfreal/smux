@@ -43,7 +43,7 @@ func (alloc *Allocator) Get(size int) *[]byte {
 }
 
 func (alloc *Allocator) Put(buffer *[]byte) error {
-	if buffer == nil || cap(*buffer) == 0 {
+	if buffer == nil || cap(*buffer) < 64 || cap(*buffer) > 65536 {
 		return errors.New("allocator Put() incorrect buffer size")
 	}
 	return buf.DefaultAllocator.Put(*buffer)

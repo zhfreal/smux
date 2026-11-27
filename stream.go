@@ -438,8 +438,10 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 
 		frame.data = b[:size]
 		n, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
-		atomic.AddUint32(&s.numWritten, uint32(size))
-		sent += n
+		if n > 0 {
+			atomic.AddUint32(&s.numWritten, uint32(n))
+			sent += n
+		}
 		if err != nil {
 			return sent, err
 		}
@@ -530,8 +532,10 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 
 				// transmit of frame
 				nw, err := s.sess.writeFrameInternal(frame, deadline, CLSDATA)
-				atomic.AddUint32(&s.numWritten, uint32(size))
-				sent += nw
+				if nw > 0 {
+					atomic.AddUint32(&s.numWritten, uint32(nw))
+					sent += nw
+				}
 				if err != nil {
 					return sent, err
 				}

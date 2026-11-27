@@ -56,17 +56,22 @@ type Config struct {
 	// MaxStreamBuffer is used to control the maximum
 	// number of data per stream
 	MaxStreamBuffer int
+
+	// MaxIncomingStreams limits the maximum number of concurrent streams
+	// accepted on a session. Non-positive values fall back to defaultMaxIncomingStreams.
+	MaxIncomingStreams int
 }
 
 // DefaultConfig is used to return a default configuration
 func DefaultConfig() *Config {
 	return &Config{
-		Version:           1,
-		KeepAliveInterval: 10 * time.Second,
-		KeepAliveTimeout:  30 * time.Second,
-		MaxFrameSize:      32768,
-		MaxReceiveBuffer:  4194304,
-		MaxStreamBuffer:   65536,
+		Version:            1,
+		KeepAliveInterval:  10 * time.Second,
+		KeepAliveTimeout:   30 * time.Second,
+		MaxFrameSize:       32768,
+		MaxReceiveBuffer:   4194304,
+		MaxStreamBuffer:    65536,
+		MaxIncomingStreams: defaultMaxIncomingStreams,
 	}
 }
 

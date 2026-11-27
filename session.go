@@ -37,10 +37,11 @@ import (
 )
 
 const (
-	defaultAcceptBacklog = 1024
-	minShaperNotifySize  = 16
-	maxShaperSize        = 1024
-	openCloseTimeout     = 30 * time.Second // Timeout for opening/closing streams
+	defaultAcceptBacklog      = 1024
+	defaultMaxIncomingStreams = 1024
+	minShaperNotifySize       = 16
+	maxShaperSize             = 1024
+	openCloseTimeout          = 30 * time.Second // Timeout for opening/closing streams
 )
 
 // CLASSID represents the class of a frame
@@ -73,10 +74,11 @@ var (
 
 // writeRequest represents a request to write a frame
 type writeRequest struct {
-	class  CLASSID
-	frame  Frame
-	seq    uint32
-	result chan writeResult
+	class   CLASSID
+	frame   Frame
+	dataBuf *[]byte
+	seq     uint32
+	result  chan writeResult
 }
 
 // writeResult represents the result of a write request
@@ -97,8 +99,9 @@ type Session struct {
 	bucket       int32         // token bucket
 	bucketNotify chan struct{} // used for waiting for tokens
 
-	streams    map[uint32]*stream // all streams in this session
-	streamLock sync.Mutex         // locks streams
+	streams            map[uint32]*stream // all streams in this session
+	maxIncomingStreams int                // maximum concurrent streams accepted on this session
+	streamLock         sync.Mutex         // locks streams
 
 	die     chan struct{} // flag session has died
 	dieOnce sync.Once
@@ -134,6 +137,10 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	s.conn = conn
 	s.config = config
 	s.streams = make(map[uint32]*stream)
+	s.maxIncomingStreams = config.MaxIncomingStreams
+	if s.maxIncomingStreams <= 0 {
+		s.maxIncomingStreams = defaultMaxIncomingStreams
+	}
 	s.chAccepts = make(chan *stream, defaultAcceptBacklog)
 	s.bucket = int32(config.MaxReceiveBuffer)
 	s.bucketNotify = make(chan struct{}, 1)
@@ -426,15 +433,32 @@ func (s *Session) recvLoop() {
 		case cmdNOP:
 		case cmdSYN: // stream opening
 			var accepted *stream
+			var rejected bool
 			s.streamLock.Lock()
 			if _, ok := s.streams[sid]; !ok {
-				stream := newStream(sid, s.config.MaxFrameSize, s)
-				s.streams[sid] = stream
-				accepted = stream
+				if len(s.streams) >= s.maxIncomingStreams {
+					rejected = true
+				} else {
+					stream := newStream(sid, s.config.MaxFrameSize, s)
+					s.streams[sid] = stream
+					accepted = stream
+				}
 			}
 			s.streamLock.Unlock()
 
-			if accepted != nil {
+			if rejected {
+				// Non-blocking FIN notification so recvLoop cannot stall when sendLoop is backed up.
+				finReq := writeRequest{
+					class:  CLSCTRL,
+					frame:  newFrame(byte(s.config.Version), cmdFIN, sid),
+					seq:    atomic.AddUint32(&s.requestID, 1),
+					result: make(chan writeResult, 1),
+				}
+				select {
+				case s.shaper <- finReq:
+				default:
+				}
+			} else if accepted != nil {
 				select {
 				case s.chAccepts <- accepted:
 				case <-s.die:
@@ -529,6 +553,18 @@ func (s *Session) keepalive() {
 // it's best to keep fair bandwidth among streams.
 func (s *Session) shaperLoop() {
 	chShaper := s.shaper
+	defer func() {
+		for {
+			select {
+			case r := <-s.shaper:
+				if r.dataBuf != nil {
+					defaultAllocator.Put(r.dataBuf)
+				}
+			default:
+				return
+			}
+		}
+	}()
 
 	for {
 		select {
@@ -597,6 +633,18 @@ func (s *Session) sendLoop() {
 	var err error
 	var vec [][]byte // vector for writeBuffers
 
+	defer func() {
+		for {
+			request, ok := s.sq.Pop()
+			if !ok {
+				return
+			}
+			if request.dataBuf != nil {
+				defaultAllocator.Put(request.dataBuf)
+			}
+		}
+	}()
+
 	bw, ok := createWriteBuffers(s.conn)
 
 	if ok {
@@ -634,6 +682,10 @@ EVENT_LOOP:
 					copy(buf[headerSize:], request.frame.data)
 					n, err = s.conn.Write(buf[:headerSize+len(request.frame.data)])
 				}
+				if request.dataBuf != nil {
+					defaultAllocator.Put(request.dataBuf)
+					request.dataBuf = nil
+				}
 
 				n -= headerSize
 				if n < 0 {
@@ -669,19 +721,37 @@ func (s *Session) writeControlFrame(f Frame) (n int, err error) {
 
 // internal writeFrame version to support deadline used in keepalive
 func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class CLASSID) (int, error) {
+	// Copy payload into an allocator-owned buffer so sendLoop never reads
+	// caller memory after timeout or session close (prevents pooled-buffer UAF).
+	var dataBuf *[]byte
+	if len(f.data) > 0 {
+		dataBuf = defaultAllocator.Get(len(f.data))
+		copy(*dataBuf, f.data)
+		f.data = *dataBuf
+	}
 	req := writeRequest{
-		class:  class,
-		frame:  f,
-		seq:    atomic.AddUint32(&s.requestID, 1),
-		result: make(chan writeResult, 1),
+		class:   class,
+		frame:   f,
+		dataBuf: dataBuf,
+		seq:     atomic.AddUint32(&s.requestID, 1),
+		result:  make(chan writeResult, 1),
 	}
 	select {
 	case s.shaper <- req:
 	case <-s.die:
+		if dataBuf != nil {
+			defaultAllocator.Put(dataBuf)
+		}
 		return 0, io.ErrClosedPipe
 	case <-s.chSocketWriteError:
+		if dataBuf != nil {
+			defaultAllocator.Put(dataBuf)
+		}
 		return 0, s.socketWriteError.Load().(error)
 	case <-deadline:
+		if dataBuf != nil {
+			defaultAllocator.Put(dataBuf)
+		}
 		return 0, ErrTimeout
 	}
 
