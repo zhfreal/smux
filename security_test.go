@@ -158,3 +158,58 @@ func TestMaxIncomingStreamsLimit(t *testing.T) {
 		t.Fatalf("expected at least 6 rejected FINs, got %d", fc)
 	}
 }
+
+func TestWriteV2ReportsPartialSentOnMalformedUpdateOrFin(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	cfg := DefaultConfig()
+	cfg.Version = 2
+	cfg.KeepAliveDisabled = true
+	sess, err := Client(cConn, cfg)
+	if err != nil {
+		t.Fatalf("Client: %v", err)
+	}
+	defer sess.Close()
+
+	go func() {
+		var hdr [headerSize]byte
+		for {
+			if _, rErr := io.ReadFull(sConn, hdr[:]); rErr != nil {
+				return
+			}
+			length := int(binary.LittleEndian.Uint16(hdr[2:]))
+			if length > 0 {
+				_, _ = io.CopyN(io.Discard, sConn, int64(length))
+			}
+			if hdr[1] == cmdPSH {
+				// Reply with a malformed cmdUPD claiming more consumed bytes than written.
+				var upd [headerSize + szCmdUPD]byte
+				upd[0] = 2
+				upd[1] = cmdUPD
+				binary.LittleEndian.PutUint16(upd[2:], szCmdUPD)
+				binary.LittleEndian.PutUint32(upd[4:], binary.LittleEndian.Uint32(hdr[4:]))
+				binary.LittleEndian.PutUint32(upd[8:], 1<<20) // peerConsumed >> numWritten
+				binary.LittleEndian.PutUint32(upd[12:], 65536)
+				_, _ = sConn.Write(upd[:])
+			}
+		}
+	}()
+
+	s, err := sess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer s.Close()
+
+	// Write > initialPeerWindow (256KB) so writeV2 sends initial window then waits on cmdUPD.
+	payload := make([]byte, initialPeerWindow+1024)
+	n, wErr := s.Write(payload)
+	if !errors.Is(wErr, ErrConsumed) {
+		t.Fatalf("expected ErrConsumed, got n=%d err=%v", n, wErr)
+	}
+	if n != initialPeerWindow {
+		t.Fatalf("expected partial sent=%d before ErrConsumed, got %d", initialPeerWindow, n)
+	}
+}

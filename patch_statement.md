@@ -1,38 +1,51 @@
 # Codebase Change Statement: smux
 
-**Current Codebase:** `zhfreal/smux` (`meta-patched`, Tag: `v1.5.50+patch3`)  
-**Original Upstream Baseline:** `MetaCubeX/smux` (Branch `meta`, Tag: `meta-v1.5.50`, Commit `d0c8756d3141ce2c9aa1046df6a93985441c6033`)  
-**Repository Location:** `./smux-mine`  
-**Status:** Production-Ready, Verified (`go build ./...`, `go vet ./...`, and `go test -race` passing)
+**Current Codebase:** `zhfreal/smux` (`meta-patched`)  
+**Original Upstream Baseline:** `MetaCubeX/smux` (Branch `meta`, Tag `meta-v1.5.50`, Commit `d0c8756d3141ce2c9aa1046df6a93985441c6033`)  
+**Repository Location:** `./smux-mine`
 
 ---
 
-## 1. Executive Summary
+### Executive Summary
 
-This document records the delta between `zhfreal/smux @ meta-patched` and the upstream baseline `MetaCubeX/smux @ meta-v1.5.50` (`d0c8756d`).
+This document describes the complete delta between `zhfreal/smux` and the upstream baseline `MetaCubeX/smux @ meta-v1.5.50` (`d0c8756d3141ce2c9aa1046df6a93985441c6033`).
 
-The modifications cover pooled buffer/heap safety, stream backing-array retention cleanup, and online dependency alignment with `zhfreal/sing`.
-
----
-
-## 2. Bug Fixes & Memory Remediations
-
-### 2.1 Allocator Size & Capacity Guards (`alloc.go`)
-* Guarded `Allocator.Get(size)` for `size <= 0` (returning an empty `&[]byte{}`) and `Allocator.Put(buffer)` for `buffer == nil || cap(*buffer) == 0`, preventing zero-capacity slices from entering `buf.DefaultAllocator`.
-
-### 2.2 Pooled `shaperHeap` Reuse (`shaper.go`)
-* Added `shaperHeapPool` (`sync.Pool`, initial capacity 8) in `shaperQueue.Push` and `Pop` (returning emptied heaps with `cap(*h) <= 256` after `(*h)[:0]`), eliminating per-stream heap allocations under bursty multiplexing.
-
-### 2.3 Stream Buffer & Head Backing-Array Reclamation (`stream.go`)
-* Cleared `s.heads[0] = nil` (and `s.buffers[0] = nil` in `writeToV1`/`writeToV2`) on dequeue in `tryReadV1`, `tryReadV2`, `writeToV1`, and `writeToV2`, and reset `s.buffers = nil; s.heads = nil` whenever `len(s.buffers) == 0` so consumed stream queues do not pin backing arrays in memory.
+The modifications cover pooled buffer/heap safety, use-after-free prevention on timed-out writes, incoming stream limits, stream backing-array reclamation, partial write accounting, and dependency alignment (`go 1.26.0`, `golang.org/x/sys v0.50.0`, and `github.com/metacubex/sing v0.5.9` replaced with `github.com/zhfreal/sing v0.5.10-0.20261205021448-33160977955a`).
 
 ---
 
-## 3. Modified Files Matrix
+## New Features
 
-| File Path | Status | Change Category | Summary of Delta Relative to Upstream `meta-v1.5.50` (`d0c8756d`) |
+None beyond upstream `MetaCubeX/smux @ meta-v1.5.50` (aside from the `Config.MaxIncomingStreams` resource-limit knob described under Bugfixes).
+
+---
+
+## Bugfixes
+
+### 1. Allocator Size & Capacity Guards (`alloc.go`)
+* Guarded `(*Allocator).Get(size)` for `size <= 0` (returning an empty `&[]byte{}`) and `(*Allocator).Put(buffer)` for `buffer == nil || cap(*buffer) < 64 || cap(*buffer) > 65536`, preventing panics when undersized, oversized, or nil slices are passed to `buf.DefaultAllocator`.
+
+### 2. Pooled Write Isolation, Drain Cleanup & Stream Limits (`mux.go`, `session.go`)
+* Added `Config.MaxIncomingStreams` (defaulting to `defaultMaxIncomingStreams = 1024`) and enforced it in `(*Session).recvLoop` on `cmdSYN`, rejecting excess incoming streams with a non-blocking `cmdFIN` to bound memory and goroutine usage.
+* Copied outbound frame payloads in `(*Session).writeFrameInternal` into allocator-owned buffers (`writeRequest.dataBuf`) so `sendLoop` never reads caller-owned or pooled memory after a write timeout or session close, and returned `dataBuf` to `defaultAllocator` on abort paths, `shaperLoop` exit, `sendLoop` exit, and after frame transmission.
+
+### 3. Pooled `shaperHeap` Reuse (`shaper.go`)
+* Added `shaperHeapPool` (`sync.Pool`, initial capacity 8) in `(*shaperQueue).Push` and `(*shaperQueue).Pop` (returning emptied heaps with `cap(*h) <= 256` after `(*h)[:0]`), reducing per-stream heap allocations during multiplexing.
+
+### 4. Stream Buffer Reclamation & Write Accounting (`stream.go`)
+* Cleared `s.heads[0] = nil` (and `s.buffers[0] = nil` in `writeToV1`/`writeToV2`) on dequeue in `tryReadV1`, `tryReadV2`, `writeToV1`, and `writeToV2`, resetting `s.buffers = nil; s.heads = nil` when empty so consumed stream queues do not pin backing arrays.
+* Updated `writeV1` and `writeV2` to accumulate `s.numWritten` and `sent` using the actual written count `n`/`nw` only when `> 0` instead of adding `size` unconditionally on failed writes, and preserved `sent` on `ErrConsumed` and `io.EOF` returns in `writeV2`.
+
+---
+
+### Modified and Added Files Matrix
+
+| File Path | Status | Category | Summary of Delta Relative to Upstream `meta-v1.5.50` (`d0c8756d`) |
 | :--- | :--- | :--- | :--- |
-| `alloc.go` | **Modified** | **Safety / Bugfix** | `size <= 0` and `cap(*buffer) == 0` guards in `Allocator.Get`/`Put`. |
-| `shaper.go` | **Modified** | **Performance / Memory** | Added `shaperHeapPool` (`cap(*h) <= 256` return cap) in `shaperQueue`. |
-| `stream.go` | **Modified** | **Memory Leak Fix** | Nil-clears dequeued `s.buffers`/`s.heads` slots and resets empty slices to `nil`. |
-| `go.mod` / `go.sum` | **Modified** | **Dependencies** | Updated Go toolchain to `go 1.26.0`, `golang.org/x/sys v0.50.0`, and replaced `github.com/metacubex/sing` with `github.com/zhfreal/sing v0.5.10-0.20261125005639-d6d53d30c901`. |
+| `alloc.go` | **Modified** | Bugfix | `size <= 0` and `cap(*buffer) < 64 \|\| cap(*buffer) > 65536` guards in `Allocator.Get`/`Put`. |
+| `mux.go` | **Modified** | Bugfix | Added `Config.MaxIncomingStreams` option and default (`1024`). |
+| `session.go` | **Modified** | Bugfix | Enforced `maxIncomingStreams` on `cmdSYN`, isolated `writeFrameInternal` payloads in `dataBuf`, and added `shaperLoop`/`sendLoop` drain cleanup. |
+| `shaper.go` | **Modified** | Bugfix | Added `shaperHeapPool` (`cap(*h) <= 256` return cap) in `shaperQueue`. |
+| `stream.go` | **Modified** | Bugfix | Nil-cleared dequeued slots/slices and fixed `numWritten`/`sent` partial write accounting in `writeV1`/`writeV2`. |
+| `security_test.go` | **Added** | Testing | Regression tests for `Allocator.Put` bounds, timed-out pooled-buffer isolation, `MaxIncomingStreams`, and `writeV2` partial `sent` reporting. |
+| `go.mod` / `go.sum` | **Modified** | Dependencies | Updated toolchain to `go 1.26.0`, `golang.org/x/sys v0.50.0`, and replaced `github.com/metacubex/sing` (`v0.5.9`) with `github.com/zhfreal/sing v0.5.10-0.20261205021448-33160977955a`. |
