@@ -380,6 +380,8 @@ func (s *stream) waitRead() error {
 		return io.EOF
 	case <-s.sess.chSocketReadError:
 		return s.sess.socketReadError.Load().(error)
+	case <-s.sess.chSocketWriteError:
+		return s.sess.socketWriteError.Load().(error)
 	case <-s.sess.chProtoError:
 		return s.sess.protoError.Load().(error)
 	case <-deadline:
@@ -562,8 +564,12 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 			return sent, io.ErrClosedPipe
 		case <-deadline:
 			return sent, ErrTimeout
+		case <-s.sess.chSocketReadError:
+			return sent, s.sess.socketReadError.Load().(error)
 		case <-s.sess.chSocketWriteError:
 			return sent, s.sess.socketWriteError.Load().(error)
+		case <-s.sess.chProtoError:
+			return sent, s.sess.protoError.Load().(error)
 		case <-s.chUpdate: // notify of remote data consuming and window update
 			continue
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -211,5 +212,170 @@ func TestWriteV2ReportsPartialSentOnMalformedUpdateOrFin(t *testing.T) {
 	}
 	if n != initialPeerWindow {
 		t.Fatalf("expected partial sent=%d before ErrConsumed, got %d", initialPeerWindow, n)
+	}
+}
+
+type readErrWriteBlockConn struct {
+	readErr  error
+	writeCh  chan struct{}
+	closeCh  chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *readErrWriteBlockConn) Read(b []byte) (int, error) {
+	return 0, c.readErr
+}
+
+func (c *readErrWriteBlockConn) Write(b []byte) (int, error) {
+	select {
+	case <-c.writeCh:
+		return 0, net.ErrClosed
+	case <-c.closeCh:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *readErrWriteBlockConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+func (c *readErrWriteBlockConn) LocalAddr() net.Addr                { return nil }
+func (c *readErrWriteBlockConn) RemoteAddr() net.Addr               { return nil }
+func (c *readErrWriteBlockConn) SetDeadline(t time.Time) error      { return nil }
+func (c *readErrWriteBlockConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *readErrWriteBlockConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func TestSessionReadErrorExitsLoopsAndUnblocksWritesWithoutClose(t *testing.T) {
+	errRead := errors.New("injected read error")
+	conn := &readErrWriteBlockConn{
+		readErr: errRead,
+		writeCh: make(chan struct{}),
+		closeCh: make(chan struct{}),
+	}
+	defer conn.Close()
+
+	baseG := runtime.NumGoroutine()
+	cfg := DefaultConfig()
+	cfg.KeepAliveDisabled = true
+	sess, err := Server(conn, cfg)
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	// Intentionally do NOT call sess.Close() until after verifying loops & writes unblock.
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, wErr := sess.writeFrameInternal(newFrame(byte(cfg.Version), cmdNOP, 0), nil, CLSCTRL)
+		writeErrCh <- wErr
+	}()
+
+	select {
+	case wErr := <-writeErrCh:
+		if !errors.Is(wErr, errRead) {
+			t.Fatalf("expected injected read error from writeFrameInternal, got %v", wErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("writeFrameInternal hung after socket read error")
+	}
+
+	// Verify recvLoop, shaperLoop, and sendLoop all exited without sess.Close().
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseG+1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > baseG+1 {
+		t.Fatalf("goroutine leak after socket read error: base=%d now=%d", baseG, got)
+	}
+	_ = sess.Close()
+}
+
+type readBlockWriteErrConn struct {
+	writeErr  error
+	closeCh   chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *readBlockWriteErrConn) Read(b []byte) (int, error) {
+	<-c.closeCh
+	return 0, io.EOF
+}
+
+func (c *readBlockWriteErrConn) Write(b []byte) (int, error) {
+	return 0, c.writeErr
+}
+
+func (c *readBlockWriteErrConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closeCh) })
+	return nil
+}
+
+func (c *readBlockWriteErrConn) LocalAddr() net.Addr                { return nil }
+func (c *readBlockWriteErrConn) RemoteAddr() net.Addr               { return nil }
+func (c *readBlockWriteErrConn) SetDeadline(t time.Time) error      { return nil }
+func (c *readBlockWriteErrConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *readBlockWriteErrConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func TestSessionWriteErrorUnblocksAcceptAndStreamRead(t *testing.T) {
+	errWrite := errors.New("injected write error")
+	conn := &readBlockWriteErrConn{
+		writeErr: errWrite,
+		closeCh:  make(chan struct{}),
+	}
+	defer conn.Close()
+
+	cfg := DefaultConfig()
+	cfg.KeepAliveDisabled = true
+	sess, err := Server(conn, cfg)
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	defer sess.Close()
+
+	// Seed a stream on the session before write error occurs.
+	st := newStream(1, cfg.MaxFrameSize, sess)
+	sess.streamLock.Lock()
+	sess.streams[1] = st
+	sess.streamLock.Unlock()
+	streamWrapper := &Stream{stream: st}
+
+	acceptErrCh := make(chan error, 1)
+	go func() {
+		_, aErr := sess.AcceptStream()
+		acceptErrCh <- aErr
+	}()
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		var buf [16]byte
+		_, rErr := streamWrapper.Read(buf[:])
+		readErrCh <- rErr
+	}()
+
+	// Trigger write error via a control frame write.
+	_, wErr := sess.writeFrameInternal(newFrame(byte(cfg.Version), cmdNOP, 0), nil, CLSCTRL)
+	if !errors.Is(wErr, errWrite) {
+		t.Fatalf("expected injected write error, got %v", wErr)
+	}
+
+	select {
+	case aErr := <-acceptErrCh:
+		if !errors.Is(aErr, errWrite) {
+			t.Fatalf("expected AcceptStream to return write error, got %v", aErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("AcceptStream hung after socket write error")
+	}
+
+	select {
+	case rErr := <-readErrCh:
+		if !errors.Is(rErr, errWrite) {
+			t.Fatalf("expected Stream.Read to return write error, got %v", rErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stream.Read hung after socket write error")
 	}
 }

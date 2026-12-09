@@ -246,6 +246,8 @@ func (s *Session) AcceptStream() (*Stream, error) {
 		return nil, ErrTimeout
 	case <-s.chSocketReadError:
 		return nil, s.socketReadError.Load().(error)
+	case <-s.chSocketWriteError:
+		return nil, s.socketWriteError.Load().(error)
 	case <-s.chProtoError:
 		return nil, s.protoError.Load().(error)
 	case <-s.die:
@@ -402,6 +404,8 @@ func (s *Session) recvLoop() {
 		for atomic.LoadInt32(&s.bucket) <= 0 && !s.IsClosed() {
 			select {
 			case <-s.bucketNotify:
+			case <-s.chSocketWriteError:
+				return
 			case <-s.die:
 				// If it returns here, Accept() and OpenStream() are unblocked with io.ErrClosedPipe,
 				// causing recvLoop to exit gracefully. If recvLoop is blocked in io.ReadFull, however,
@@ -542,6 +546,12 @@ func (s *Session) keepalive() {
 					return
 				}
 			}
+		case <-s.chSocketReadError:
+			return
+		case <-s.chSocketWriteError:
+			return
+		case <-s.chProtoError:
+			return
 		case <-s.die:
 			return
 		}
@@ -569,6 +579,12 @@ func (s *Session) shaperLoop() {
 	for {
 		select {
 		case <-s.die:
+			return
+		case <-s.chSocketReadError:
+			return
+		case <-s.chSocketWriteError:
+			return
+		case <-s.chProtoError:
 			return
 		case r := <-chShaper:
 			s.sq.Push(r)
@@ -659,6 +675,12 @@ EVENT_LOOP:
 		select {
 		case <-s.die:
 			return
+		case <-s.chSocketReadError:
+			return
+		case <-s.chSocketWriteError:
+			return
+		case <-s.chProtoError:
+			return
 		case <-s.chShaperPending:
 			for {
 				request, ok := s.sq.Pop()
@@ -743,11 +765,21 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 			defaultAllocator.Put(dataBuf)
 		}
 		return 0, io.ErrClosedPipe
+	case <-s.chSocketReadError:
+		if dataBuf != nil {
+			defaultAllocator.Put(dataBuf)
+		}
+		return 0, s.socketReadError.Load().(error)
 	case <-s.chSocketWriteError:
 		if dataBuf != nil {
 			defaultAllocator.Put(dataBuf)
 		}
 		return 0, s.socketWriteError.Load().(error)
+	case <-s.chProtoError:
+		if dataBuf != nil {
+			defaultAllocator.Put(dataBuf)
+		}
+		return 0, s.protoError.Load().(error)
 	case <-deadline:
 		if dataBuf != nil {
 			defaultAllocator.Put(dataBuf)
@@ -760,8 +792,12 @@ func (s *Session) writeFrameInternal(f Frame, deadline <-chan time.Time, class C
 		return result.n, result.err
 	case <-s.die:
 		return 0, io.ErrClosedPipe
+	case <-s.chSocketReadError:
+		return 0, s.socketReadError.Load().(error)
 	case <-s.chSocketWriteError:
 		return 0, s.socketWriteError.Load().(error)
+	case <-s.chProtoError:
+		return 0, s.protoError.Load().(error)
 	case <-deadline:
 		return 0, ErrTimeout
 	}
