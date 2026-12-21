@@ -100,7 +100,8 @@ type Session struct {
 	bucketNotify chan struct{} // used for waiting for tokens
 
 	streams            map[uint32]*stream // all streams in this session
-	maxIncomingStreams int                // maximum concurrent streams accepted on this session
+	numIncomingStreams int                // active incoming streams accepted via peer cmdSYN
+	maxIncomingStreams int                // maximum concurrent incoming streams accepted on this session
 	streamLock         sync.Mutex         // locks streams
 
 	die     chan struct{} // flag session has died
@@ -205,6 +206,8 @@ func (s *Session) OpenStream() (*Stream, error) {
 		return nil, s.socketReadError.Load().(error)
 	case <-s.chSocketWriteError:
 		return nil, s.socketWriteError.Load().(error)
+	case <-s.chProtoError:
+		return nil, s.protoError.Load().(error)
 	case <-s.die:
 		return nil, io.ErrClosedPipe
 	default:
@@ -384,6 +387,9 @@ func (s *Session) streamClosed(sid uint32) {
 			s.notifyBucket()
 		}
 	}
+	if stream.isIncoming && s.numIncomingStreams > 0 {
+		s.numIncomingStreams--
+	}
 	delete(s.streams, sid)
 }
 
@@ -440,11 +446,13 @@ func (s *Session) recvLoop() {
 			var rejected bool
 			s.streamLock.Lock()
 			if _, ok := s.streams[sid]; !ok {
-				if len(s.streams) >= s.maxIncomingStreams {
+				if s.numIncomingStreams >= s.maxIncomingStreams {
 					rejected = true
 				} else {
 					stream := newStream(sid, s.config.MaxFrameSize, s)
+					stream.isIncoming = true
 					s.streams[sid] = stream
+					s.numIncomingStreams++
 					accepted = stream
 				}
 			}
@@ -725,6 +733,7 @@ EVENT_LOOP:
 				// store conn error
 				if err != nil {
 					s.notifyWriteError(err)
+					_ = s.conn.Close()
 					return
 				}
 			}

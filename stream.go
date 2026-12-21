@@ -38,8 +38,9 @@ type Stream struct {
 
 // Stream implements net.Conn
 type stream struct {
-	id   uint32 // Stream identifier
-	sess *Session
+	id         uint32 // Stream identifier
+	sess       *Session
+	isIncoming bool // true if accepted via peer cmdSYN
 
 	buffers [][]byte  // slice of buffers holding ordered incoming data
 	heads   []*[]byte // slice heads of the buffers above, kept for recycle
