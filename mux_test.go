@@ -86,13 +86,16 @@ func TestConfig(t *testing.T) {
 		return
 	}
 
-	config = DefaultConfig()
-	config.MaxReceiveBuffer = math.MaxInt32 + 1
-	err = VerifyConfig(config)
-	t.Log(err)
-	if err == nil {
-		t.Fatal("expected an error")
-		return
+	if math.MaxInt > math.MaxInt32 {
+		overMaxInt32 := uint64(math.MaxInt32) + 1
+		config = DefaultConfig()
+		config.MaxReceiveBuffer = int(overMaxInt32)
+		err = VerifyConfig(config)
+		t.Log(err)
+		if err == nil {
+			t.Fatal("expected an error")
+			return
+		}
 	}
 
 	config = DefaultConfig()
@@ -127,8 +130,12 @@ func TestConfig(t *testing.T) {
 }
 
 func TestConfigMaxReceiveBufferUpperBound(t *testing.T) {
+	if math.MaxInt <= math.MaxInt32 {
+		t.Skip("MaxReceiveBuffer cannot exceed math.MaxInt32 on 32-bit architectures")
+	}
+	overMaxInt32 := uint64(math.MaxInt32) + 1
 	config := DefaultConfig()
-	config.MaxReceiveBuffer = math.MaxInt32 + 1
+	config.MaxReceiveBuffer = int(overMaxInt32)
 	if err := VerifyConfig(config); err == nil {
 		t.Fatal("expected verify failure for excessive MaxReceiveBuffer")
 	}
